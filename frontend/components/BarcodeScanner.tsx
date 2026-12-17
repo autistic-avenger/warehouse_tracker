@@ -37,14 +37,21 @@ export default function BarcodeScanner({
       new Map([[DecodeHintType.TRY_HARDER, true]]),
     );
     let active = true;
-    let stopCamera: (() => void) | null = null;
+    let stream: MediaStream | null = null;
+    let video: HTMLVideoElement | null = null;
+    let stopDecoder: (() => void) | null = null;
     let invertedScanTimer: number | null = null;
     const invertedCanvas = document.createElement("canvas");
     const invertedContext = invertedCanvas.getContext("2d", { willReadFrequently: true });
 
     function stopScanning() {
-      stopCamera?.();
+      stopDecoder?.();
       if (invertedScanTimer !== null) window.clearInterval(invertedScanTimer);
+      stream?.getTracks().forEach((track) => track.stop());
+      if (video) {
+        video.pause();
+        video.srcObject = null;
+      }
     }
 
     function scanInvertedFrame() {
@@ -78,29 +85,61 @@ export default function BarcodeScanner({
     }
 
     async function startCamera() {
+      if (!window.isSecureContext) {
+        setCameraError("Camera access requires HTTPS or localhost. Open the app on a secure address, or enter the barcode below.");
+        return;
+      }
       if (!navigator.mediaDevices?.getUserMedia || !videoRef.current) {
         setCameraError("Camera scanning isn’t available here. Enter the barcode below instead.");
         return;
       }
+      let videoStarted = false;
       try {
-        const controls = await reader.decodeFromConstraints(
-          { audio: false, video: { facingMode: { ideal: "environment" } } },
-          videoRef.current,
-          (result) => {
-            if (!active || !result || decodedRef.current) return;
+        stream = await navigator.mediaDevices.getUserMedia({
+          audio: false,
+          video: {
+            facingMode: { ideal: "environment" },
+            width: { ideal: 1280 },
+          },
+        });
+        video = videoRef.current;
+        if (!active || !video) {
+          stream.getTracks().forEach((track) => track.stop());
+          return;
+        }
+        video.srcObject = stream;
+        await video.play();
+        if (!active) return;
+        videoStarted = true;
+        setCameraReady(true);
+        invertedScanTimer = window.setInterval(scanInvertedFrame, 450);
+
+        const controls = await reader.decodeFromVideoElement(video, (result, error) => {
+            if (!active || decodedRef.current) return;
+            if (!result) {
+              if (error && !["NotFoundException", "ChecksumException", "FormatException"].includes(error.name)) {
+                setCameraError("Camera is on, but the scanner couldn’t read this frame. Move the barcode closer and reduce glare.");
+              }
+              return;
+            }
+            if (error) {
+              setCameraError("Camera is on, but the scanner couldn’t read this frame. Move the barcode closer and reduce glare.");
+              return;
+            }
             decodedRef.current = true;
             stopScanning();
             onScan(result.getText().trim());
-          },
-        );
-        stopCamera = () => controls.stop();
+          });
+        stopDecoder = () => controls.stop();
         if (!active) controls.stop();
-        else {
-          invertedScanTimer = window.setInterval(scanInvertedFrame, 450);
-          setCameraReady(true);
-        }
       } catch (error) {
-        if (active) setCameraError(cameraMessage(error));
+        if (active && videoStarted) {
+          setCameraError("Camera feed is on, but barcode scanning couldn’t start. Enter the barcode below.");
+        } else if (active) {
+          stream?.getTracks().forEach((track) => track.stop());
+          if (video) video.srcObject = null;
+          setCameraError(cameraMessage(error));
+        }
       }
     }
 
