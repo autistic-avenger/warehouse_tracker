@@ -2,6 +2,7 @@
 
 import { FormEvent, useEffect, useRef, useState } from "react";
 import { BrowserMultiFormatReader } from "@zxing/browser";
+import { DecodeHintType } from "@zxing/library";
 import Modal from "./Modal";
 
 function cameraMessage(error: unknown): string {
@@ -32,9 +33,49 @@ export default function BarcodeScanner({
   const [code, setCode] = useState("");
 
   useEffect(() => {
-    const reader = new BrowserMultiFormatReader();
+    const reader = new BrowserMultiFormatReader(
+      new Map([[DecodeHintType.TRY_HARDER, true]]),
+    );
     let active = true;
     let stopCamera: (() => void) | null = null;
+    let invertedScanTimer: number | null = null;
+    const invertedCanvas = document.createElement("canvas");
+    const invertedContext = invertedCanvas.getContext("2d", { willReadFrequently: true });
+
+    function stopScanning() {
+      stopCamera?.();
+      if (invertedScanTimer !== null) window.clearInterval(invertedScanTimer);
+    }
+
+    function scanInvertedFrame() {
+      const video = videoRef.current;
+      if (!active || decodedRef.current || !video || !invertedContext || video.videoWidth === 0) return;
+      const scale = Math.min(1, 1280 / video.videoWidth);
+      const width = Math.round(video.videoWidth * scale);
+      const height = Math.round(video.videoHeight * scale);
+      if (invertedCanvas.width !== width || invertedCanvas.height !== height) {
+        invertedCanvas.width = width;
+        invertedCanvas.height = height;
+      }
+      try {
+        invertedContext.drawImage(video, 0, 0, width, height);
+        const pixels = invertedContext.getImageData(0, 0, width, height);
+        for (let i = 0; i < pixels.data.length; i += 4) {
+          pixels.data[i] = 255 - pixels.data[i];
+          pixels.data[i + 1] = 255 - pixels.data[i + 1];
+          pixels.data[i + 2] = 255 - pixels.data[i + 2];
+        }
+        invertedContext.putImageData(pixels, 0, 0);
+        const result = reader.decodeFromCanvas(invertedCanvas);
+        if (result && !decodedRef.current) {
+          decodedRef.current = true;
+          stopScanning();
+          onScan(result.getText().trim());
+        }
+      } catch {
+        // A frame without a readable barcode is expected while the camera is moving.
+      }
+    }
 
     async function startCamera() {
       if (!navigator.mediaDevices?.getUserMedia || !videoRef.current) {
@@ -48,26 +89,25 @@ export default function BarcodeScanner({
           (result) => {
             if (!active || !result || decodedRef.current) return;
             decodedRef.current = true;
-            controlsStop();
+            stopScanning();
             onScan(result.getText().trim());
           },
         );
         stopCamera = () => controls.stop();
         if (!active) controls.stop();
-        else setCameraReady(true);
+        else {
+          invertedScanTimer = window.setInterval(scanInvertedFrame, 450);
+          setCameraReady(true);
+        }
       } catch (error) {
         if (active) setCameraError(cameraMessage(error));
       }
     }
 
-    function controlsStop() {
-      stopCamera?.();
-    }
-
     void startCamera();
     return () => {
       active = false;
-      stopCamera?.();
+      stopScanning();
     };
   }, [onScan]);
 
@@ -90,7 +130,7 @@ export default function BarcodeScanner({
           {cameraReady && <div className="scanner-guide" aria-hidden="true"><span /></div>}
         </div>
         <p className="scanner-instructions" role="status">
-          Point the camera at the product barcode. We’ll add the code as the item SKU.
+          Hold the barcode in the frame. Sideways, upside-down, and light-on-dark codes are checked too.
         </p>
         {cameraError && <p className="scanner-hint">{cameraError}</p>}
 
